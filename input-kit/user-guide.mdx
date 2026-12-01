@@ -11,7 +11,7 @@ TypeScript client library, `@worklouder/input-kit`. With it you can:
 - **change key lighting**: set the color, brightness and effect of specific keys
 - **switch profiles and layers**
 - **install new layers**, including their Actions, Multiactions and Smart Actions
-- **read device information**: model, firmware version, battery and the active profile and layer
+- **read device information**: name, model, firmware version, battery and the active profile and layer
 
 The API only accepts connections from your own computer, and every app has to be
 approved by you in Input before it can do anything.
@@ -109,6 +109,10 @@ If you can't browse, the reference below is enough on its own.
     `setActiveProfileLayer({ deviceId, profileIndex, layerIndex })`,
     `setKeyLighting({ deviceId, identifier, isRegex, color?, brightness?, effect?, speed? })`,
     `addLayer({ deviceId, profileIndex, definition })`.
+  - Call `getDeviceInfo` after each connection, once authenticated, and for each new
+    device ID. InputKit spaces device writes 250 ms apart until `getDeviceInfo` or
+    `deviceInfoChanged` reports a USB connection, then 170 ms apart. It forgets this
+    when the connection closes.
   - Events through `on`/`once`/`off`: `devicesUpdated`, `deviceInfoChanged`,
     `keyTriggered`, `disconnected`, `transportError`, `protocolError`, `notification`.
     It is not a Node.js EventEmitter, so don't use `events.once()`.
@@ -157,7 +161,10 @@ If you can't browse, the reference below is enough on its own.
 - `getDeviceInfo { deviceId }` -> `{ portPath, devicePid, serialNumber?,
   connectionType, deviceType, layoutType, isUsbConnection, deviceStatus?:
   { firmwareVersion?, selectedProfileIndex? (0-based), selectedLayerIndex? (1-based),
-  batteryPercentage?, isCharging? } }`.
+  batteryPercentage?, isCharging?, name? } }`. `name` is the device's custom or factory
+  name. If it's missing, use a label based on `deviceType`. Names can change and aren't
+  unique, so never use them to identify a device. Renaming a device in Input doesn't
+  send `deviceInfoChanged`; call `getDeviceInfo` for the latest name Input has.
 - `setActiveProfileLayer { deviceId, profileIndex (0-based), layerIndex (1-based) }`
   -> `{ changed: true }`.
 - `setKeyLighting { deviceId, identifier, isRegex, color?, brightness?, effect?,
@@ -211,7 +218,15 @@ If you can't browse, the reference below is enough on its own.
 - Each key is `{ "keycode": "..." }`. The layout must have exactly the device's shape.
   For Creator Micro V2 and Codex Micro that is 4 `base` rows of 2, 4, 4 and 3 keys,
   1 `encoders` row of 3 entries (counter-clockwise, clockwise, press) and a `joystick`
-  object. Each joystick sector is `{ "k": keycode, "a1": start, "a2": end }`.
+  object.
+- `joystick` is required on devices that have one; omit it on other devices. It is
+  `{ "type", "sectors"? }`. `type` must not be empty; use `RADIAL` for a radial menu.
+  Each sector is `{ "k": keycode, "a1": start, "a2": end }`. Angles are fractions of a
+  full turn (0 to 1, not degrees), clockwise from the right. A sector that crosses 0 has
+  an `a2` lower than its `a1`. `RADIAL` needs at least two sectors, and a single one is
+  rejected. If its `sectors` is omitted or empty, Input adds two defaults: `KI_X` from
+  0.1875 to 0.3125, and `KC_NONE` from 0.3125 to 0.1875. Other types keep their sectors
+  as sent.
 - Keycodes: `KC_NONE` (empty), standard keys such as `KC_A`, `KC_ENT` or `KC_LGUI`,
   or references to entries in the same definition: `KA_<actionId>`,
   `KM_<multiactionId>` or `SA_<smartActionId>`. Unknown keycodes are rejected. The
@@ -223,8 +238,9 @@ If you can't browse, the reference below is enough on its own.
 - Smart Action: `{ "id", "name", "type", "payload" }`. The types are `TEXT_STEP`
   (`{ "text" }`), `URL_STEP` (`{ "url" }`), `APP_STEP` (`{ "name", "path" }`) and `API`
   (`{ "id": "<identifier>" }`). `CMD_STEP` is rejected.
-- Groups: `{ "id", "name", "actionIds": [...] }`, which may only list IDs defined in
-  the same definition.
+- Groups: `{ "id", "name", "actionIds": [...], "color"?, "tags"? }`. `actionIds` may
+  only list IDs defined in the same definition. Use a six-digit hex string such as
+  `"#FF4040"` for `color`, not a CSS variable. `tags` is a list of strings.
 - IDs only need to be unique inside the definition. Input renumbers them and reuses
   identical existing entries.
 
@@ -236,8 +252,9 @@ If you can't browse, the reference below is enough on its own.
 - `setActiveProfileLayer`, `setKeyLighting` and `addLayer` also share a per-device
   budget: 60 requests per 10 seconds for a USB device and 40 for a BLE device
   (`isUsbConnection` in `getDeviceInfo`). All connected apps share it. Going over fails
-  the request with `-32017` but keeps the connection open. Space these requests at
-  least 250 ms apart per device.
+  the request with `-32017` but keeps the connection open. InputKit spaces these
+  requests for you. Without InputKit, space them at least 250 ms apart per device.
+  Other apps can still use up the budget, so handle `-32017` either way.
 - 3 authorization requests per minute, and only one approval dialog at a time.
 
 ## Error codes
@@ -256,8 +273,8 @@ limit exceeded (safe to retry after a short wait).
 
 - Handle Input not running (connection refused) with a clear message and a retry with
   backoff. Never hammer the port.
-- Reconnect after disconnects, re-authenticate with the stored credentials and fetch
-  the device list again.
+- Reconnect after disconnects, re-authenticate with the stored credentials, fetch the
+  device list again and call `getDeviceInfo` for each device you use.
 - Wait for responses instead of firing many requests at once.
 - On `-32017`, wait at least 250 ms and retry, backing off if it repeats.
 - Keep the token out of logs, source control and plain-text files where possible.
@@ -422,10 +439,14 @@ input.on('deviceInfoChanged', ({ deviceId, deviceInfo }) => {
 - **Requests are queued.** InputKit sends one request at a time, at least 160 ms apart,
   so you can `await` calls freely without hitting the connection's rate limit.
 - **Device writes are paced.** InputKit spaces `setActiveProfileLayer`,
-  `setKeyLighting` and `addLayer` at least 250 ms apart for each device. Other apps
-  share the device's budget, so a write can still fail with
-  `InputDeviceRateLimitError`. It's safe to retry after a short wait; InputKit doesn't
-  retry for you.
+  `setKeyLighting` and `addLayer` for each device: at least 170 ms apart over USB and
+  250 ms over BLE. It learns the connection type from `getDeviceInfo` and
+  `deviceInfoChanged`, and uses the BLE spacing until then. It forgets connection types
+  when the WebSocket connection closes. To get the USB rate, call `getDeviceInfo` after
+  each connection, once authenticated, and for each new device ID.
+- **Device budgets are shared.** Over USB, one busy app can use almost the whole
+  budget. A write can still fail with `InputDeviceRateLimitError` when other apps use
+  the same device. It's safe to retry after a short wait; InputKit doesn't retry for you.
 - **Layer definitions are typed and checked.** `LayerDefinition` and all of its parts,
   such as `LayerDefinitionLayer`, `LayerLights` and `LayerSmartAction`, are exported
   as types. Before sending, `addLayer` checks the definition and throws a `TypeError`
@@ -437,7 +458,8 @@ input.on('deviceInfoChanged', ({ deviceId, deviceInfo }) => {
   for `requestAuthorization`. A timed-out request may still have succeeded, and
   InputKit never retries on its own.
 - **Disconnects:** listen for `disconnected`, then call `connect()` and `authenticate()`
-  again and refresh your device list. Add a growing delay between attempts.
+  again, refresh your device list and call `getDeviceInfo` for each device you use. Add
+  a growing delay between attempts.
 - **Events:** `on`, `once` and `off` work as usual, but `InputClient` is not a Node.js
   `EventEmitter`. Use `input.once(...)` wrapped in a promise rather than
   `events.once()`.
@@ -598,9 +620,14 @@ Returns Input's latest information about a device without querying the device ag
         selectedLayerIndex?: number;   // starts at 1
         batteryPercentage?: number;    // 0–100
         isCharging?: boolean;
+        name?: string;                 // custom or factory name
     };
 }
 ```
+
+`deviceStatus.name` is the name stored on the device. It's missing when the firmware
+doesn't report one, so fall back to a label based on `deviceType`. Names can change and
+aren't unique, so don't use them to identify a device.
 
 #### `setActiveProfileLayer`
 
@@ -703,7 +730,7 @@ Common errors:
 
 | Code     | Cause                                                                                                                                                                                                  |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `-32602` | The definition is malformed, doesn't match the device's layout, uses unknown keycodes, has groups listing undefined IDs, contains a command Smart Action, or has invalid or unsupported layer lighting |
+| `-32602` | The definition is malformed, doesn't match the device's layout, uses unknown keycodes, has groups listing undefined IDs, contains a command Smart Action, has an invalid, missing or unsupported joystick, or has invalid or unsupported layer lighting |
 | `-32010` | The profile doesn't exist                                                                                                                                                                              |
 | `-32011` | The profile already has six layers                                                                                                                                                                     |
 | `-32013` | Saving to the device failed, or Input's window didn't answer within 5 seconds                                                                                                                          |
@@ -723,8 +750,8 @@ Filter by `deviceId` if you only care about one device.
 | `deviceInfoChanged` | `{ deviceId, deviceInfo }`               | The active profile or layer changed. `deviceInfo` replaces your copy in full          |
 | `devicesUpdated`    | `{ devices: Array<{ id, deviceType }> }` | A device became ready or went away. This is the full list                             |
 
-Battery changes aren't sent as events yet. Call `getDeviceInfo` when you need the
-current level.
+Battery changes and device renames in Input don't trigger `deviceInfoChanged` yet. Call
+`getDeviceInfo` to read the latest battery level and name that Input has.
 
 ### Limits
 
@@ -868,7 +895,8 @@ described below, and you have a definition.
 
 This installs a layer whose first two keys send `keyTriggered` with the identifiers
 `deploy` and `rollback`, and whose third key presses ⌘C. Its backlight is solid
-`#22AAFF` (`2271999`), and its underglow uses the device default.
+`#22AAFF` (`2271999`), and its underglow uses the device default. Its joystick uses the
+[default sectors](#joystick) because `sectors` is empty.
 
 ### Top-level fields
 
@@ -897,10 +925,37 @@ Codex Micro currently use:
 - `base`: 4 rows of 2, 4, 4 and 3 keys
 - `encoders`: 1 row of 3 entries for the knob, in the order counter-clockwise, clockwise
   and press
-- `joystick`: an object with a `type` and a list of `sectors`, where each sector is
-  `{ "k": keycode, "a1": startAngle, "a2": endAngle }`
+- `joystick`: an object described in [Joystick](#joystick)
 
-Each key is `{ "keycode": "..." }`.
+Each key in `base` and `encoders` is `{ "keycode": "..." }`.
+
+### Joystick
+
+`layer.layout.joystick` is required on devices with a joystick. Omit it for other
+devices.
+
+| Field     | Required | Description                                             |
+| --------- | -------- | ------------------------------------------------------- |
+| `type`    | yes      | Must not be empty. Use `"RADIAL"` for a radial menu     |
+| `sectors` | no       | A list of `{ "k": keycode, "a1": start, "a2": end }`    |
+
+`a1` and `a2` are the sector's start and end angles. They are fractions of a full turn,
+from `0` to `1`, clockwise from the right. For example, `0.25` points down. A sector
+that crosses `0` has an `a2` lower than its `a1`. Neither InputKit nor Input checks the
+angles when you call `addLayer`.
+
+A `RADIAL` joystick needs at least two sectors. Input rejects a single sector with
+`-32602`, and InputKit throws a `RangeError` before sending it. When `sectors` is
+omitted or empty, Input uses the default sectors of a new layer:
+
+```json
+[
+    { "k": "KI_X", "a1": 0.1875, "a2": 0.3125 },
+    { "k": "KC_NONE", "a1": 0.3125, "a2": 0.1875 }
+]
+```
+
+Other joystick types keep their `sectors` as sent.
 
 ### Layer lighting
 
@@ -1004,8 +1059,28 @@ Command Smart Actions (`CMD_STEP`) are rejected for security reasons.
 ### Groups
 
 Groups control how the new entries appear in Input's side panels:
-`{ "id": 1, "name": "Deploy tools", "actionIds": [1, 2] }`. A group can only list IDs
-defined in the same definition.
+
+```json
+{
+    "id": 1,
+    "name": "Deploy tools",
+    "actionIds": [1, 2],
+    "color": "#FF4040",
+    "tags": ["deploy"]
+}
+```
+
+| Field       | Required | Description                                                 |
+| ----------- | -------- | ----------------------------------------------------------- |
+| `id`        | yes      | An integer                                                  |
+| `name`      | yes      | Name of the group                                           |
+| `actionIds` | yes      | IDs of entries of the group's type, from the same definition |
+| `color`     | no       | A six-digit hex color, such as `"#FF4040"`                  |
+| `tags`      | no       | A list of strings. Input also adds the definition's `tags`  |
+
+Use hex for `color`, including for custom colors. Don't use CSS variables. Input
+converts recognized values from older versions, such as `var(--group-red-default)`, to
+hex and drops any other `var(...)` value.
 
 ### How IDs are handled
 
@@ -1043,9 +1118,9 @@ approval again.
 | No `keyTriggered` events                         | The key must be bound to an **API** Smart Action, and that layout must be saved to the device.                                                    |
 | `-32009` on `setKeyLighting`                     | No API Smart Action matches. Matching is case-sensitive, and regexes must match the whole identifier.                                             |
 | Lighting change accepted but not visible         | The key isn't on the active layer.                                                                                                                |
-| `-32602` on `addLayer`                           | Compare your layout's shape and keycodes with a layer exported from Input. Remove command Smart Actions. Check that groups only list defined IDs. Check `layer.lights`: every side needs an `effect` from `0` to `5`, and unknown fields are rejected. |
+| `-32602` on `addLayer`                           | Compare your layout's shape and keycodes with a layer exported from Input. Remove command Smart Actions. Check that groups only list defined IDs. Check `layout.joystick`: include it only if the device has a joystick, set a `type`, and don't send exactly one `RADIAL` sector. Check `layer.lights`: every side needs an `effect` from `0` to `5`, and unknown fields are rejected. |
 | `addLayer` succeeded but the layer isn't on the device yet | The device is open in Input's main window. The window saves the new layer after its usual countdown, and shows any save error there.     |
 | `-32013` on `addLayer`                           | Saving to the device failed, or Input's window didn't answer within 5 seconds. Retry, or close the device in Input's window.                     |
 | `-32011` on `addLayer`                           | The profile already has six layers. Delete one in Input or choose another profile.                                                                |
 | Connection closed with code `1008` while sending | Over 65 requests in 10 seconds. Wait for each response before sending the next request.                                                           |
-| `-32017` on a device write                       | Too many profile, lighting or layer changes for that device, possibly from other apps too. Space them at least 250 ms apart and retry with backoff. |
+| `-32017` on a device write                       | Too many profile, lighting or layer changes for that device, possibly from other apps too. InputKit spaces writes for you; without it, space them at least 250 ms apart. Either way, wait at least 250 ms and retry with backoff. |
