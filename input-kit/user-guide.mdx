@@ -67,10 +67,9 @@ Assume my device has no keys for this integration yet, and create them yourself:
 - Install the layer only once. There is no API to list, update or remove layers, so
   every `addLayer` call adds another copy. Remember that it was installed (for example
   next to the stored credentials) and offer an explicit command to reinstall it.
-- The new layer is always added as the profile's last layer, but no API reports its
-  index. To switch to it, call `setActiveProfileLayer` on that profile with
-  `layerIndex` 6, then 5 and so on: layers that don't exist fail with `-32015`, and the
-  first call that succeeds has selected the new layer.
+- Input appends the new layer to the profile, and `addLayer` doesn't report its index.
+  Ask me to select the new layer in Input after the save finishes. If I provide its
+  1-based index, you can switch to it with `setActiveProfileLayer` after the save.
 - If `addLayer` fails with `-32011`, the profile already has six layers. Tell me to
   delete one in Input or to choose another profile.
 - Only if I say I already set up API Smart Actions in Input, use the identifiers I give
@@ -84,11 +83,11 @@ lighting. If you can browse the web, read them before writing code and follow th
 patterns:
 
 - https://github.com/worklouder/claude-plugin (Claude Code plugin, Node.js ESM):
-  `src/input.mjs` for the InputKit connection, authorization, layer install and lighting;
-  `resources/claude-layer.json` for a complete layer definition with API Smart Actions
+  `src/device/device.mjs` for the InputKit connection, authorization, layer install and lighting;
+  `resources/claude-cli-layer.json` for a complete layer definition with API Smart Actions
   such as `claude.agent.1`.
 - https://github.com/worklouder/cursor-plugin (Cursor plugin, Node.js CommonJS):
-  `src/client/client.cjs` for the InputKit client with reconnects;
+  `src/input/client.cjs` for the InputKit client with reconnects;
   `src/helper/controller.cjs` for layer installation and key handling;
   `src/domain/lighting.cjs` for status lighting; `src/resources/layers/cursor-default.json`
   for the layer definition.
@@ -98,9 +97,9 @@ If you can't browse, the reference below is enough on its own.
 ## How to connect
 
 - If the project is JavaScript or TypeScript, use the official client library
-  `@worklouder/input-kit` (npm). It needs Node.js 22.4+ or any runtime with a standard
-  global `WebSocket`, has no dependencies, and handles framing, request queueing, rate
-  limits and timeouts. API:
+  `@worklouder/input-kit` (npm). It needs Node.js 22.4+ or another runtime with global
+  `WebSocket` and `TextEncoder`. It handles framing, request queueing, rate limits
+  and timeouts without dependencies. API:
   - `new InputClient({ applicationName })`, then `await connect()` and `await close()`.
   - `requestAuthorization()` resolves to `{ applicationId, token }` and shows an
     approval dialog in Input. Call it only on the very first run.
@@ -128,12 +127,12 @@ If you can't browse, the reference below is enough on its own.
     are fixed. Only loopback hosts are accepted.
   - One JSON-RPC request per text frame:
     `{"jsonrpc":"2.0","id":1,"method":"getDevices","params":{}}`.
-    No batches, no client notifications, no binary frames. `id` is an integer or a
+    No batches, no client notifications, no binary frames. `id` is a safe integer or a
     string of at most 128 characters. `params` must be an object when present.
   - Responses carry the same `id` with either `result` or
     `error: { code, message }`. Server events are notifications without an `id`:
     `{"jsonrpc":"2.0","method":"keyTriggered","params":{...}}`.
-  - Native clients must not send an `Origin` header. Browser pages may connect, but
+  - Leave the `Origin` header unset in native clients. Browser pages may connect, but
     their credentials only work from the same website origin.
 
 ## Authorization (both approaches)
@@ -149,8 +148,9 @@ If you can't browse, the reference below is enough on its own.
   result is `{ "authenticated": true }`.
 - A connection must authenticate within 30 seconds of opening, including the time the
   user spends on the approval dialog, or Input closes it.
-- If `authenticate` fails with `-32001`, the app was revoked: delete the stored
-  credentials and run the first-run flow again.
+- If `authenticate` fails with `-32001`, the credentials are invalid for this
+  connection and Input closes it. Check that the origin matches the one used for
+  authorization. If the credentials are stale, delete them, reconnect and authorize again.
 
 ## Methods (all need an authenticated connection)
 
@@ -194,13 +194,27 @@ If you can't browse, the reference below is enough on its own.
 
 ## Layer definition for addLayer
 
+This example starts with unassigned buttons on a Creator Micro V2 Pro. For each API
+key, replace its `KC_NONE` with `SA_<smartActionId>` and add the matching entry to
+`smartActions`.
+
 ```json
 {
   "id": 1, "name": "My layer", "os": [0], "keyboardLayoutTypes": ["universal"],
   "devices": ["creator_micro_v2_pro"],
-  "layer": { "id": 0, "name": "My layer", "color": "#FF0000", "os": 0,
-             "layout": { "base": [[...],[...],[...],[...]], "encoders": [[...]],
-                         "joystick": { "type": "RADIAL", "sectors": [] } } },
+  "layer": {
+    "id": 0, "name": "My layer", "color": "#FF0000", "os": 0,
+    "layout": {
+      "base": [
+        [{ "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }],
+        [{ "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }],
+        [{ "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }],
+        [{ "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }]
+      ],
+      "encoders": [[{ "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }, { "keycode": "KC_NONE" }]],
+      "joystick": { "type": "RADIAL", "sectors": [] }
+    }
+  },
   "actions": [], "multiactions": [], "smartActions": [],
   "actionGroups": [], "multiactionGroups": [], "smartActionGroups": []
 }
@@ -275,7 +289,8 @@ limit exceeded (safe to retry after a short wait).
   backoff. Never hammer the port.
 - Reconnect after disconnects, re-authenticate with the stored credentials, fetch the
   device list again and call `getDeviceInfo` for each device you use.
-- Wait for responses instead of firing many requests at once.
+- Wait for each response. Without InputKit, also space requests at least 160 ms
+  apart per connection to stay within its rate limit.
 - On `-32017`, wait at least 250 ms and retry, backing off if it repeats.
 - Keep the token out of logs, source control and plain-text files where possible.
 - Explain to me how to run the result, what to approve in Input on the first run, and
@@ -291,8 +306,8 @@ limit exceeded (safe to retry after a short wait).
   must be connected, and Input must have finished loading its configuration. Until
   then the device doesn't appear in `getDevices`, and requests for it fail with
   `-32008 Device not ready`.
-- For **InputKit**: Node.js 22.4 or later, or another runtime with a standard global
-  `WebSocket` (Deno, Bun, browsers).
+- For **InputKit**: Node.js 22.4 or later, or another runtime with global `WebSocket`
+  and `TextEncoder` (Deno, Bun, browsers).
 - For **any other language**: a WebSocket client library, for example `websockets`
   for Python or `gorilla/websocket` for Go.
 
@@ -365,15 +380,15 @@ yarn add @worklouder/input-kit
 import { InputClient, InputApiError } from '@worklouder/input-kit';
 
 const input = new InputClient({ applicationName: 'Deploy Button' });
+const saved = await loadCredentials(); // your own secure storage
 await input.connect();
 
-const saved = await loadCredentials(); // your own secure storage
 if (saved) {
     try {
         await input.authenticate(saved);
     } catch (error) {
         if (error instanceof InputApiError && error.code === -32001) {
-            // The app was revoked in Input. Forget the credentials and ask again.
+            // Input rejected these credentials. Restart to ask for approval again.
             await deleteCredentials();
         }
         throw error;
@@ -397,9 +412,10 @@ const [device] = await input.getDevices();
 if (!device) {
     throw new Error('Connect a supported device and wait for Input to load it.');
 }
+await input.getDeviceInfo(device.id);
 
 input.on('keyTriggered', async ({ deviceId, identifier, action }) => {
-    if (identifier !== 'deploy' || action === 'release') {
+    if (deviceId !== device.id || identifier !== 'deploy' || action === 'release') {
         return;
     }
     await input.setKeyLighting({
@@ -423,15 +439,15 @@ input.on('keyTriggered', async ({ deviceId, identifier, action }) => {
 ### Switch profile and layer
 
 ```ts
-// Second profile (index 1), third layer (index 3).
-await input.setActiveProfileLayer({ deviceId: device.id, profileIndex: 1, layerIndex: 3 });
-
 input.on('deviceInfoChanged', ({ deviceId, deviceInfo }) => {
     const { selectedProfileIndex, selectedLayerIndex } = deviceInfo.deviceStatus ?? {};
     console.log(
         `Device ${deviceId} is on profile ${selectedProfileIndex}, layer ${selectedLayerIndex}`,
     );
 });
+
+// Second profile (index 1), third layer (index 3).
+await input.setActiveProfileLayer({ deviceId: device.id, profileIndex: 1, layerIndex: 3 });
 ```
 
 ### Good to know
@@ -476,8 +492,8 @@ good starting points, and the prompt in section 1 points AI agents to them too.
 
 | Project                                                                 | What it shows                                                                                                                                                                   |
 | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [worklouder/claude-plugin](https://github.com/worklouder/claude-plugin) | A Claude Code plugin in Node.js (ESM). `src/input.mjs` handles connection, authorization, layer install and lighting. `resources/claude-layer.json` is a full layer definition. |
-| [worklouder/cursor-plugin](https://github.com/worklouder/cursor-plugin) | A Cursor plugin in Node.js (CommonJS). See `src/client/client.cjs`, `src/helper/controller.cjs`, `src/domain/lighting.cjs` and `src/resources/layers/cursor-default.json`.      |
+| [worklouder/claude-plugin](https://github.com/worklouder/claude-plugin) | A Claude Code plugin in Node.js (ESM). `src/device/device.mjs` handles connection, authorization, layer install and lighting. `resources/claude-cli-layer.json` is a full layer definition. |
+| [worklouder/cursor-plugin](https://github.com/worklouder/cursor-plugin) | A Cursor plugin in Node.js (CommonJS). See `src/input/client.cjs`, `src/helper/controller.cjs`, `src/domain/lighting.cjs` and `src/resources/layers/cursor-default.json`. |
 
 Both follow the pattern recommended in this guide:
 
@@ -516,7 +532,8 @@ Every request is a JSON-RPC 2.0 object:
 { "jsonrpc": "2.0", "id": 1, "method": "getDevices", "params": {} }
 ```
 
-- `id` must be an integer or a string of at most 128 characters. Responses echo it.
+- `id` must be a safe integer (from `-9007199254740991` to `9007199254740991`)
+  or a string of at most 128 characters. Responses echo it.
 - `params` must be an object when present.
 - Batches (arrays) and notifications (requests without `id`) are not supported.
 
@@ -527,7 +544,7 @@ A response contains either `result` or `error`:
 ```
 
 ```json
-{ "jsonrpc": "2.0", "id": 1, "error": { "code": -32004, "message": "Device not found" } }
+{ "jsonrpc": "2.0", "id": 1, "error": { "code": -32001, "message": "Authentication required" } }
 ```
 
 Events from Input are notifications without an `id`:
@@ -639,7 +656,8 @@ Switches profile and layer in one step.
 - **Errors:** `-32010` profile not found, `-32015` layer not found, `-32016` the device
   rejected the change, `-32017` the device's rate limit was exceeded.
 
-The `deviceInfoChanged` event that follows is the authoritative confirmation.
+Listen for `deviceInfoChanged` before sending the request to track the selection
+reported by the device.
 
 ```json
 {
@@ -709,8 +727,8 @@ an existing profile.
   `profileIndex` starts at 0.
 - **Result:** `{ added: true }`
 
-The new layer becomes the profile's last layer. The active layer doesn't change; call
-`setActiveProfileLayer` to switch to it.
+The new layer becomes the profile's last layer. To switch to it after the save
+finishes, select it in Input or call `setActiveProfileLayer` if you know its index.
 
 What `{ added: true }` means depends on whether the device is open in Input's main
 window:
@@ -770,9 +788,10 @@ connection limit, including `requestAuthorization` and `authenticate`.
 
 Device writes are `setActiveProfileLayer`, `setKeyLighting` and `addLayer`. They share
 one budget per device across every connected app, so another app can use part of
-yours. `getDevices` and `getDeviceInfo` don't count. A request that reaches the device
-and then fails, for example with `-32009` or `-32015`, still counts. Check
-`isUsbConnection` in `getDeviceInfo` to see which limit applies.
+yours. `getDevices` and `getDeviceInfo` don't count toward the device limit. A write
+can consume the device budget even if it fails before reaching the hardware, for
+example with `-32009` or `-32015`. Check `isUsbConnection` in `getDeviceInfo` to see
+which limit applies.
 
 When a device write fails with `-32017`, the connection stays open and you can retry.
 Wait at least 250 ms and back off if it happens again. Retries also count toward the
@@ -822,10 +841,11 @@ refer to. It's the same format Input uses for its built-in layer presets.
 ### Start from an exported layer
 
 The easiest way to get a valid layout and valid keycodes is to build the layer in Input
-first and export it: open the layer's menu and choose **Export layer**. The exported
-file contains `layer`, `actions`, `multiactions`, `smartActions` and the group lists.
+first. Open **Layer settings** and click **Export**. The exported file contains
+`layer`, `actions`, `multiactions`, `smartActions` and the group lists.
 Add the top-level `id`, `name`, `os`, `keyboardLayoutTypes` and `devices` fields
-described below, and you have a definition.
+described below. Remove the exported `layer.lights`, or convert it to the numeric
+format in [Layer lighting](#layer-lighting) to keep the exported colors and effects.
 
 ### Structure
 
@@ -963,9 +983,11 @@ Other joystick types keep their `sectors` as sent.
 the same numeric conventions as `setKeyLighting`.
 
 ```json
-"lights": {
-    "backlight": { "effect": 1, "color": 16711680, "brightness": 0.6 },
-    "underglow": { "effect": 3, "speed": 0.3 }
+{
+    "lights": {
+        "backlight": { "effect": 1, "color": 16711680, "brightness": 0.6 },
+        "underglow": { "effect": 3, "speed": 0.3 }
+    }
 }
 ```
 
@@ -1019,7 +1041,7 @@ to Actions that already exist on the device; include everything the layer needs.
 ```json
 {
     "id": 1,
-    "name": "Copy",
+    "name": "Type C",
     "color": "#FFAA00",
     "icon": "optional",
     "keyInputs": [{ "keycode": "KC_C", "delay": 0, "actionType": 2 }]
@@ -1098,9 +1120,9 @@ with duplicates.
 ## 7. Managing app access
 
 Open **Settings** in Input and choose **Manage external app permissions** to see every
-approved app, with its origin and when it was last used. Revoking an app removes its
-permission and immediately disconnects it. The next time it connects, it has to ask for
-approval again.
+approved app and when it was last used. To revoke permission, click **Remove access**
+next to the app, then click **Click to remove**. Input immediately disconnects the app.
+The next time it connects, it has to ask for approval again.
 
 ---
 
@@ -1109,9 +1131,9 @@ approval again.
 | Problem                                          | What to check                                                                                                                                     |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Connection refused                               | Input isn't running, or something else is using port 19147.                                                                                       |
-| Connection rejected immediately                  | Use `127.0.0.1`, `[::1]` or `localhost` and the path `/input`. Native apps must not send an `Origin` header. Five apps may already be connected.  |
+| Connection rejected immediately                  | Use `127.0.0.1`, `[::1]` or `localhost` and the path `/input`. Leave the `Origin` header unset in native apps. Five apps may already be connected. |
 | Connection closes after about 30 seconds         | You didn't authenticate in time, or the approval dialog took too long.                                                                            |
-| `-32001` on `authenticate`                       | The app was revoked, or the credentials came from a different origin. Delete them and authorize again.                                            |
+| `-32001` on `authenticate`                       | The credentials are invalid or belong to a different origin. Check the origin, or reconnect and authorize again.                                   |
 | `-32002` on `requestAuthorization`               | Another approval dialog is open, or there were more than three requests in the last minute. Wait and retry.                                       |
 | `getDevices` returns `[]`                        | No supported device is connected, or Input is still loading it. Wait for `devicesUpdated`.                                                        |
 | `-32004 Device not found`                        | The device reconnected and its ID changed. Call `getDevices` again.                                                                               |
@@ -1120,7 +1142,7 @@ approval again.
 | Lighting change accepted but not visible         | The key isn't on the active layer.                                                                                                                |
 | `-32602` on `addLayer`                           | Compare your layout's shape and keycodes with a layer exported from Input. Remove command Smart Actions. Check that groups only list defined IDs. Check `layout.joystick`: include it only if the device has a joystick, set a `type`, and don't send exactly one `RADIAL` sector. Check `layer.lights`: every side needs an `effect` from `0` to `5`, and unknown fields are rejected. |
 | `addLayer` succeeded but the layer isn't on the device yet | The device is open in Input's main window. The window saves the new layer after its usual countdown, and shows any save error there.     |
-| `-32013` on `addLayer`                           | Saving to the device failed, or Input's window didn't answer within 5 seconds. Retry, or close the device in Input's window.                     |
+| `-32013` on `addLayer`                           | Saving to the device failed, or Input's window didn't answer within 5 seconds. Check the profile in Input before retrying to avoid adding a duplicate. |
 | `-32011` on `addLayer`                           | The profile already has six layers. Delete one in Input or choose another profile.                                                                |
-| Connection closed with code `1008` while sending | Over 65 requests in 10 seconds. Wait for each response before sending the next request.                                                           |
+| Connection closed with code `1008` while sending | If Input reports `Rate limit exceeded`, keep requests at least 160 ms apart per connection. Input also uses `1008` for authentication failures and revocation. |
 | `-32017` on a device write                       | Too many profile, lighting or layer changes for that device, possibly from other apps too. InputKit spaces writes for you; without it, space them at least 250 ms apart. Either way, wait at least 250 ms and retry with backoff. |
